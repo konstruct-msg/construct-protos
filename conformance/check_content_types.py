@@ -67,6 +67,12 @@ def main() -> int:
         if value not in proto:
             errors.append(f"{row['name']} = {value} has a row but is not in envelope.proto")
 
+    # A reader decides a byte-5 type it does not know by the number: silent from here up.
+    first_silent = vectors.get("first_silent_number")
+    if not isinstance(first_silent, int) or not 1 <= first_silent <= 255:
+        errors.append(f"first_silent_number {first_silent!r} must be a number from 1 to 255")
+        first_silent = 256
+
     for value, row in sorted(rows.items()):
         where = f"{row.get('name', value)} = {value}"
         if row["disposition"] not in DISPOSITIONS:
@@ -89,6 +95,11 @@ def main() -> int:
                 errors.append(f"{where}: own_devices_only but routing_kind is not SENDER_SYNC")
             if row["sealed_inner_content_type"]:
                 errors.append(f"{where}: own_devices_only but may appear on a SealedInner (the peer path)")
+        if value >= first_silent and row["disposition"] != "silent_control":
+            errors.append(
+                f"{where}: from first_silent_number ({first_silent}) up a type is silent_control — "
+                f"an older reader drops it unread"
+            )
         # "Not carried" and "has a disposition in the transcript" cannot both be true.
         if row["disposition"] == "not_carried" and row["knst_byte5"]:
             errors.append(f"{where}: marked not_carried but knst_byte5 is true")
