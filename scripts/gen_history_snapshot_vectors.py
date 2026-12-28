@@ -48,6 +48,9 @@ MSG_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 PEER_USER = bytes.fromhex("00000000000040008000000000000002")
 CREATED_AT = 1_800_000_000
 TS_MS = 1_800_000_000_000
+# A shared chat: PEER_USER hands USER_ID the messages it exchanged with PAST_USER.
+PAST_USER = bytes.fromhex("00000000000040008000000000000003")
+SHARED_SECRET = bytes(range(0xE0, 0x100))
 
 
 # --- protobuf (proto3, no deps) ------------------------------------------------
@@ -105,6 +108,41 @@ def encode_manifest(*, phase: int, source_device_id: str, **counts: int) -> byte
         ]
     )
     return body
+
+
+def encode_shared_manifest(source_device_id: str) -> bytes:
+    shared = p_bytes(1, PEER_USER) + p_bytes(2, PAST_USER) + p_varint(3, TS_MS) + p_varint(4, TS_MS)
+    return encode_manifest(phase=1, source_device_id=source_device_id, message_count=1) + p_msg(14, shared)
+
+
+def encode_shared_message() -> bytes:
+    """Written by the past account; field 5 stays unset."""
+    return b"".join(
+        [
+            p_string(1, MSG_ID),
+            p_bytes(2, PAST_USER),
+            p_bytes(3, PEER_USER),
+            p_varint(4, TS_MS),
+            p_msg(6, p_msg(1, p_string(1, "hello"))),
+            p_varint(14, 2),
+        ]
+    )
+
+
+def encode_copied_message() -> bytes:
+    """The same message on its way to the receiver's own second device."""
+    return b"".join(
+        [
+            p_string(1, MSG_ID),
+            p_bytes(2, PAST_USER),
+            p_bytes(3, PEER_USER),
+            p_varint(4, TS_MS),
+            p_bool(5, True),
+            p_msg(6, p_msg(1, p_string(1, "hello"))),
+            p_varint(14, 2),
+            p_bytes(17, PEER_USER),
+        ]
+    )
 
 
 def encode_contact() -> bytes:
@@ -193,6 +231,10 @@ def encode_profile_share() -> bytes:
             p_bytes(16, bytes(inner)),
         ]
     )
+
+
+def encode_shared_reaction() -> bytes:
+    return p_string(1, MSG_ID) + p_bytes(2, PEER_USER) + p_string(3, "👍") + p_varint(4, TS_MS + 10)
 
 
 def encode_reaction() -> bytes:
@@ -581,6 +623,16 @@ def main() -> int:
     ck_nearby = hkdf_sha256(ck_ecdh + ck_kem, b"construct_transfer_v2", SNAPSHOT_ID)
     ck_file = hkdf_sha256(ck_ecdh + ck_kem, b"construct_history_file_v1", SNAPSHOT_ID)
 
+    ck_shared = hkdf_sha256(ck_ecdh + ck_kem + SHARED_SECRET, b"construct_shared_chat_v1", SNAPSHOT_ID)
+
+    ck_consent = hkdf_sha256(ck_shared, b"construct_shared_chat_consent_v1", SNAPSHOT_ID)
+    man_shared = encode_shared_manifest(source_hex)
+    shared_msg = encode_shared_message()
+    v29 = build_opening(keys, typ=0x04)
+    v30 = stream([(RT_MANIFEST, man_shared), (RT_MESSAGE, shared_msg), (RT_REACTION, encode_shared_reaction())])
+    v31 = stream([(RT_MANIFEST, man_shared), (RT_CONTACT, contact), (RT_MESSAGE, shared_msg)])
+    v32 = stream([(RT_MANIFEST, man1), (RT_MESSAGE, encode_copied_message())])
+
     file_key = bytes.fromhex(keys["file_channel_key"])
     file_cth1 = stream([(RT_MANIFEST, man3), (RT_MESSAGE, msg_text), (RT_MEDIA, encode_split_media())])
     v27 = v23 + seal_stream(file_key, file_cth1)
@@ -760,6 +812,69 @@ def main() -> int:
             "chunk_open_failed",
             extra={"from": "V27", "mutation": "swap_chunks_0_1"},
             note="V27 with its first two sealed chunks (length prefix included) exchanged; chunk 0 must not open",
+        ),
+        vec(
+            "V29",
+            "ctt1_v2_opening_shared_chat",
+            "ctt1_v2_opening",
+            "verify_ok_with_tag",
+            hex_payload=v29.hex(),
+            extra={"tag": "ctt1v2-s"},
+            note="type 0x04: a contact hands over a shared chat; a receiver that waits for its own account's history refuses it, and the other way round",
+        ),
+        vec(
+            "V30",
+            "shared_chat",
+            "cth1_stream",
+            "applied",
+            hex_payload=v30.hex(),
+            records=["manifest", "message", "reaction", "end"],
+            phase=1,
+            extra={
+                "shared_chat": True,
+                "from_account": PEER_USER.hex(),
+                "past_accounts": [PAST_USER.hex()],
+                "first_message_unix_ms": TS_MS,
+                "last_message_unix_ms": TS_MS,
+            },
+            note="the message is from the receiver's past account: theirs, though field 5 is unset",
+        ),
+        vec(
+            "V31",
+            "shared_chat_with_a_contact",
+            "cth1_stream",
+            "record_order",
+            hex_payload=v31.hex(),
+            records=["manifest", "contact", "message", "end"],
+            phase=1,
+            extra={"shared_chat": True},
+            note="a shared chat carries no contact, chat, call or peer device",
+        ),
+        vec(
+            "V32",
+            "message_copied_from",
+            "cth1_stream",
+            "decode_ok",
+            hex_payload=v32.hex(),
+            records=["manifest", "message", "end"],
+            phase=1,
+            extra={"copied_from": PEER_USER.hex()},
+            note="to a person's own device: the mark of a copy travels with the message",
+        ),
+        vec(
+            "V33",
+            "channel_key_shared_chat",
+            "shared_channel_key",
+            "exact_hex",
+            extra={
+                "ecdh": ck_ecdh.hex(),
+                "kem_shared_secret": ck_kem.hex(),
+                "secret": SHARED_SECRET.hex(),
+                "snapshot_id": SNAPSHOT_ID.hex(),
+                "shared_chat_key": ck_shared.hex(),
+                "consent": ck_consent.hex(),
+            },
+            note="HKDF-SHA256(ecdh || kem_ss || secret, construct_shared_chat_v1, info = snapshot_id); consent is HKDF-SHA256(that key, construct_shared_chat_consent_v1, info = snapshot_id)",
         ),
     ]
 
