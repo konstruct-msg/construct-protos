@@ -39,6 +39,7 @@ SIDE_CHANNELS = {
     "read_sync",
     "account_key",
     "account_key_request",
+    "chat_joins",
     None,
 }
 
