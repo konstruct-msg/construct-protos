@@ -2,9 +2,11 @@
 """The account-key vectors are the bytes the format says, rebuilt here from the prose.
 
 `knst_account_key.json` fixes what the account key signs for a device, what the device signs back,
-and what the recovery phrase signs for the key. construct-core signs and verifies, the server
-verifies; this rebuilds the signed messages with nothing but the standard library, so the file
-cannot drift from construct-docs/decisions/the-account-key-is-made-passed-and-replaced.md without
+what the recovery phrase signs for the key, and the code two people compare. construct-core signs
+and verifies, the server verifies; this rebuilds the signed messages and the code with nothing but
+the standard library, so the file cannot drift from
+construct-docs/decisions/the-account-key-is-made-passed-and-replaced.md and
+a-checked-code-brings-the-new-key.md without
 something reddening. Signatures are not checked here, their lengths are.
 
 Exit 1 on any disagreement. Run it from anywhere.
@@ -40,12 +42,22 @@ def main() -> int:
     for s in ("device_signature", "membership_signature", "root_signature"):
         check(len(bytes.fromhex(v[s])) == SIGNATURE_LEN, f"{s} is {SIGNATURE_LEN} bytes")
 
-    def opening(label: str) -> bytes:
+    def opening(label: str, generation: int = v["generation"]) -> bytes:
         return (label.encode() + struct.pack(">H", len(account)) + account
-                + struct.pack(">I", v["generation"]))
+                + struct.pack(">I", generation))
 
     fingerprint = hashlib.sha256(b"konstruct/v1/account-key" + key).digest()
     check(fingerprint.hex() == v["fingerprint"], "fingerprint")
+
+    def code(generation: int) -> str:
+        text = opening("konstruct/v1/account-code", generation) + fingerprint
+        digest = hashlib.sha512(text).digest()
+        for _ in range(5199):
+            digest = hashlib.sha512(digest + text).digest()
+        return " ".join(f"{int.from_bytes(digest[i:i + 5], 'big') % 100000:05}" for i in range(0, 30, 5))
+
+    check(code(v["generation"]) == v["code"], "code")
+    check(code(2) == v["code_of_generation_2"], "code of generation 2")
     messages = {
         "device_message": opening("konstruct/v1/account-device")
         + device["identity"] + device["verifying"] + device["hybrid"],
