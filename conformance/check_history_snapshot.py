@@ -2,7 +2,7 @@
 """Structural check of knst_history_snapshot.json against the frozen layout.
 
 Does not verify hybrid signatures (that is a client test against construct-core).
-Does check: the 28 named vectors exist, CTH1 record order and phase legality,
+Does check: the 33 named vectors exist, CTH1 record order and phase legality,
 the MediaBlob field order, frame lengths 7055 / 5421 / 7062, payload_len cap,
 the channel key derivation (HKDF, stdlib), the CTHF chunk framing, and that the
 proto has a `oneof body` and no HistoryBodyKind.
@@ -26,7 +26,7 @@ OPENING_LEN = 7055
 REPLY_LEN = 5421
 CTHF_HEADER_LEN = 7062
 MAX_RECORD_BYTES = 512 * 1024 * 1024
-REQUIRED_IDS = [f"V{i}" for i in range(1, 29)]
+REQUIRED_IDS = [f"V{i}" for i in range(1, 34)]
 KEM_CT_LEN = 1568
 MAX_SEALED_CHUNK = 65_536 + 12 + 16
 
@@ -44,6 +44,7 @@ RT = {
 
 TRANSCRIPT_TYPES = {0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 MEDIA_TYPES = {0x08}
+META_TYPES = {0x02, 0x03, 0x06, 0x07}
 
 
 def parse_cth1(data: bytes) -> tuple[list[int], list[int]]:
@@ -139,11 +140,42 @@ def names_of(types: list[int]) -> list[str]:
     return [RT.get(t, "unknown") for t in types]
 
 
-def phase_ok(phase: int, types: list[int]) -> str | None:
+def is_shared_chat(data: bytes) -> bool:
+    """Whether the manifest, the first record, has field 14 (shared_chat)."""
+    (plen,) = struct.unpack_from("<Q", data, 6)
+    payload, i = data[14 : 14 + plen], 0
+
+    def varint() -> int:
+        nonlocal i
+        value, shift = 0, 0
+        while True:
+            b = payload[i]
+            i += 1
+            value |= (b & 0x7F) << shift
+            shift += 7
+            if b < 0x80:
+                return value
+
+    while i < len(payload):
+        key = varint()
+        if key >> 3 == 14:
+            return True
+        size = varint()
+        if key & 7 == 2:
+            i += size
+    return False
+
+
+def phase_ok(phase: int, types: list[int], shared: bool) -> str | None:
     body = [t for t in types if t != 0x00]
     if not body or body[0] != 0x01:
         return "manifest not first"
     rest = body[1:]
+    if shared:
+        if phase == 2:
+            return "a shared chat is not media alone"
+        if any(t in META_TYPES for t in rest):
+            return "contact, chat, call or peer device in a shared chat"
     if phase == 1:
         if any(t in MEDIA_TYPES for t in rest):
             return "media in phase 1"
@@ -186,7 +218,7 @@ def main() -> int:
             errors.append(f"{vid} is missing")
     for vid in sorted(rows):
         if vid not in REQUIRED_IDS:
-            errors.append(f"{vid} is extra — the frozen list is V1–V28")
+            errors.append(f"{vid} is extra — the frozen list is V1–V33")
 
     consts = doc.get("$constants", {})
     if consts.get("ctt1_v2_opening_len") != OPENING_LEN:
@@ -231,7 +263,10 @@ def main() -> int:
             if phase is None:
                 errors.append(f"{where}: missing phase")
             else:
-                reason = phase_ok(phase, types)
+                shared = is_shared_chat(data)
+                if shared != row.get("shared_chat", False):
+                    errors.append(f"{where}: shared_chat in the row and in the manifest disagree")
+                reason = phase_ok(phase, types, shared)
                 if reason is None and not all(media_fields_in_order(m) for m in media_payloads(data)):
                     reason = "MediaBlob fields out of order"
                 if expect in {"record_order", "malformed"}:
@@ -270,8 +305,10 @@ def main() -> int:
                     errors.append(f"{where}: expect should be malformed")
             if vid == "V21" and expect != "verify_fail":
                 errors.append(f"{where}: expect should be verify_fail")
-            if vid == "V19" and expect != "verify_ok_with_tag":
+            if vid in {"V19", "V29"} and expect != "verify_ok_with_tag":
                 errors.append(f"{where}: expect should be verify_ok_with_tag")
+            if data[37] != (0x04 if vid == "V29" else 0x02):
+                errors.append(f"{where}: transfer type {data[37]:#x}")
 
         elif kind == "ctt1_v2_reply":
             data = bytes.fromhex(hx)
@@ -297,6 +334,15 @@ def main() -> int:
                 errors.append(f"{where}: nearby_key is not HKDF(ecdh || kem_ss, construct_transfer_v2, snapshot_id)")
             if hkdf_sha256(ikm, b"construct_history_file_v1", snap).hex() != row.get("file_key"):
                 errors.append(f"{where}: file_key is not HKDF(ecdh || kem_ss, construct_history_file_v1, snapshot_id)")
+
+        elif kind == "shared_channel_key":
+            ikm = bytes.fromhex(row["ecdh"]) + bytes.fromhex(row["kem_shared_secret"]) + bytes.fromhex(row["secret"])
+            snap = bytes.fromhex(row["snapshot_id"])
+            if hkdf_sha256(ikm, b"construct_shared_chat_v1", snap).hex() != row.get("shared_chat_key"):
+                errors.append(f"{where}: shared_chat_key is not HKDF(ecdh || kem_ss || secret, construct_shared_chat_v1, snapshot_id)")
+            key = bytes.fromhex(row.get("shared_chat_key", ""))
+            if hkdf_sha256(key, b"construct_shared_chat_consent_v1", snap).hex() != row.get("consent"):
+                errors.append(f"{where}: consent is not HKDF(shared_chat_key, construct_shared_chat_consent_v1, snapshot_id)")
 
         elif kind == "cthf_file":
             if "from" in row:

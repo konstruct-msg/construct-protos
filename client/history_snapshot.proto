@@ -28,6 +28,27 @@ message HistoryManifest {
   uint32 media_blob_count = 11;
   uint64 media_byte_count = 12;
   uint32 phase = 13;             // 1 transcript, 2 media, 3 both (file). 0 is malformed.
+  HistorySharedChat shared_chat = 14;  // set in a CTT1 type 0x04 transfer and in no other
+}
+
+// A contact hands the chat they had with a past account of the receiver over to the new one
+// (construct-docs/decisions/a-contact-hands-over-the-shared-chat.md). user_id above is then the
+// receiver's account, as in every transfer. Such a stream carries messages, reactions and media,
+// and no contact, chat, call or peer device; a record of those is a record_order failure.
+//
+// The channel key takes the secret of the receiver's code last, under a salt of its own:
+//   HKDF-SHA256(ecdh || kem_ss || secret, "construct_shared_chat_v1", info = snapshot_id)
+// The manifest is sealed in a chunk of its own, and the sender stops there. The receiver shows it,
+// and when the person takes the chat writes back 32 bytes nobody else can make:
+//   HKDF-SHA256(channel key, "construct_shared_chat_consent_v1", info = snapshot_id)
+// A connection that ends without them was a refusal: no message has left the sender.
+//
+// The code: konstruct://take-chat?id=<device id>&fp=<hex>&s=<hex>, 32-byte fp and secret.
+message HistorySharedChat {
+  bytes from_account = 1;             // 16-byte UUID: whose copy it is
+  repeated bytes past_accounts = 2;   // the receiver's accounts the chat was with; at least one
+  int64 first_message_unix_ms = 3;
+  int64 last_message_unix_ms = 4;
 }
 
 message HistoryContact {
@@ -55,7 +76,7 @@ message HistoryMessage {
   bytes from_user_id = 2;        // 16-byte UUID
   bytes to_user_id = 3;
   int64 timestamp_unix_ms = 4;
-  bool is_sent_by_me = 5;
+  bool is_sent_by_me = 5;        // unset in a shared chat: from_user_id says whose it is
   oneof body {                   // wire plaintext; discriminator and payload are one field
     shared.proto.messaging.v1.MessageContent    message_content = 6;
     shared.proto.messaging.v1.MediaAlbumMessage media_album     = 15;
@@ -69,6 +90,10 @@ message HistoryMessage {
   string transcript_language = 12;
   int64 transcript_generated_at_unix = 13;
   uint32 suite_id = 14;
+  // The account that handed this message over as a copy of a shared chat; unset for a message this
+  // account's own devices exchanged. Travels between a person's own devices, never in a shared
+  // chat: a copy of a copy is refused. 16-byte UUID. A body added later starts at field 18.
+  bytes copied_from = 17;
 }
 
 message HistoryReaction {
