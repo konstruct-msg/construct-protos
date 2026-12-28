@@ -305,6 +305,17 @@ enum ContentType {
   // fingerprint (32) of the key it means: the one the server lists. Otherwise as ACCOUNT_KEY.
   CONTENT_TYPE_ACCOUNT_KEY_REQUEST = 129;
 
+  // CHAT_JOINS — which chats the person joined into one because an account was replaced by a new
+  // one, as `ChatJoins` (below), from one of their devices to their OTHER devices. Never to a
+  // contact: it says that two accounts are one person.
+  //
+  // Framed side channel inside the ciphertext: knst_byte5 = true. OUTSIDE it is SENDER_SYNC (23),
+  // like every copy to an own device. Taken only from a device of the account the receiver
+  // believes; from anyone else it is dropped. From the silent range: an app that does not know it
+  // drops it, and sends its own list once it does.
+  // decisions/joined-chats-reach-own-devices.md
+  CONTENT_TYPE_CHAT_JOINS = 130;
+
   reserved "CONTENT_TYPE_INTAKE_KEY";
 
   // Reserved for future types
@@ -759,6 +770,31 @@ message ReadMarker {
   string last_read_message_id = 2;
   // That message's timestamp by its sender's clock, ms since the epoch.
   uint64 last_read_sent_at_ms = 3;
+}
+
+// The payload of CONTENT_TYPE_CHAT_JOINS (130): every record its sender holds, not only the
+// changed ones, so a list that was lost is made good by the next. An empty payload is an empty list.
+//
+// Per `past_account` one record stands: the greater `revision`; if equal, the one that says
+// "separate"; then the smaller `next_account` (byte order); then the smaller `continued_at_ms`. If
+// the standing records lead round in a circle, the one with the smallest `past_account` in it
+// counts as "separate". A receiver whose list, after taking this one, says more than this one does
+// answers with its own.
+message ChatJoins {
+  repeated ChatJoin joins = 1;
+}
+
+message ChatJoin {
+  // 16 bytes: the account the chat was with.
+  bytes past_account = 1;
+  // 16 bytes: the account it went on with. Empty: the two are separate again.
+  bytes next_account = 2;
+  // How many times this record was changed, from 1. What is compared; time never is, except to
+  // choose the same date everywhere.
+  uint32 revision = 3;
+  // When the chat went on, by the clock of the device where it did, shown to the person. Ms since
+  // the epoch; 0 when separate.
+  int64 continued_at_ms = 4;
 }
 
 message ContactCard {
